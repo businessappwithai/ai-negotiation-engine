@@ -1,0 +1,10 @@
+Thank you for your reply.{% if argument %} {{ argument }}{% endif %}
+
+We can offer the following package{% if options|length > 1 %}s — each is equally acceptable to us, so please choose whichever fits your business best{% endif %}:
+
+{% for option in options %}
+Option {{ option.index }}: {{ option.terms }}.
+{% endfor %}
+
+Please let us know which option works for you, or tell us more about your
+priorities and we will take them into account.
