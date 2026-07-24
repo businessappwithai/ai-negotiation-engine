@@ -1,0 +1,32 @@
+id: payment_terms_v1
+kind: payment_terms
+description: >
+  Extend DPO across a tail-spend supplier cohort, trading early-pay
+  discount triggers for longer terms.
+flow:
+  opening:
+    script: nlg/opening.j2
+    tone: collaborative
+  argumentation_models:
+    - id: working_capital_mutual_benefit
+    - id: early_pay_liquidity_offer
+    - id: market_index_reference
+  concession_strategy:
+    type: time_decay
+    curve_exponent: 3.0
+    min_acceptable_utility: 0.35
+  meso:
+    enabled: true
+    options_per_round: 3
+    min_utility_spread: 0.0
+    max_term_overlap: 1
+  escalation:
+    triggers:
+      - supplier_requests_human
+      - legal_language_detected
+      - out_of_bounds_ask
+      - sentiment_below: -0.6
+      - round_exceeds: 12
+  closing:
+    contract_template: payment_terms_amendment_v2.md
+    signature_flow: standard_two_party

@@ -1,0 +1,7 @@
+Of course — take the time you need. Our current package{% if options|length > 1 %}s remain{% else %} remains{% endif %} available:
+
+{% for option in options %}
+Option {{ option.index }}: {{ option.terms }}.
+{% endfor %}
+
+We are happy to continue whenever you are ready.

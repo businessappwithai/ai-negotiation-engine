@@ -1,0 +1,28 @@
+id: discount_renewal_v1
+kind: discount_renewal
+description: >
+  Tail-spend SaaS and services renewals: trade contract length and
+  preferred-vendor status for price discounts.
+flow:
+  opening:
+    script: nlg/opening.j2
+    tone: collaborative
+  argumentation_models:
+    - id: renewal_partnership_value
+    - id: market_index_reference
+  concession_strategy:
+    type: time_decay
+    curve_exponent: 2.0
+    min_acceptable_utility: 0.30
+  meso:
+    enabled: true
+    options_per_round: 3
+  escalation:
+    triggers:
+      - supplier_requests_human
+      - legal_language_detected
+      - sentiment_below: -0.6
+      - round_exceeds: 10
+  closing:
+    contract_template: renewal_amendment_v1.md
+    signature_flow: standard_two_party
