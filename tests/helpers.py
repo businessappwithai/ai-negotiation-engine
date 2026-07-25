@@ -10,6 +10,11 @@ from packages.domain.models import (ContractSpace, Mandate, MandateKind,
 
 FIXED_NOW = datetime(2026, 7, 24, 12, 0, tzinfo=timezone.utc)
 
+# Comfortably above make_supplier()'s annual_spend so tests that issue an
+# identity manually (bypassing the gateway's cohort-spend computation) don't
+# trip the guardrail's spend_scope_exceeded check by accident.
+SUFFICIENT_SPEND_SCOPE = Decimal(1_000_000)
+
 
 def fixed_now() -> datetime:
     return FIXED_NOW

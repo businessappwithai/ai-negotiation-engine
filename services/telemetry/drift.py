@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from packages.domain.models import MandateStatus
 from packages.events.bus import EventBus
-from packages.events.types import DriftAlarmRaised, MandatePaused
+from packages.events.types import DriftAlarmRaised, MandatePaused, SessionTerminal
 from services.orchestrator.repository import Repository
 
 DEFAULT_THRESHOLDS: dict[str, dict] = {
@@ -74,13 +74,78 @@ class DriftMonitor:
 
 
 class GovernanceService:
-    """Turns drift alarms into automatic rollback: pause the mandate."""
+    """Turns drift alarms into automatic rollback: pause the mandate.
+
+    Also the single place that turns raw per-turn/per-session outcomes into
+    the rate-style metrics DriftMonitor tracks (escalation_rate,
+    guardrail_block_rate, nlu_low_confidence_rate, conclusion_rate):
+    DriftMonitor itself only ever looks at the latest recorded value (plus
+    its own history for the z-scored metrics) — it has no notion of "rate"
+    on its own, so the rolling window/average has to happen here, once,
+    before recording.
+
+    Note: token_cost_per_session has no wiring — nothing in this codebase
+    tracks LLM token usage yet (LlmClient.structured_completion returns no
+    token counts), so that threshold in DEFAULT_THRESHOLDS never fires.
+    """
 
     def __init__(self, repo: Repository, bus: EventBus,
-                 monitor: DriftMonitor) -> None:
+                 monitor: DriftMonitor, rate_window: int = 20) -> None:
         self._repo = repo
         self._bus = bus
         self.monitor = monitor
+        self._rate_window = rate_window
+        self._turn_outcomes: dict[str, deque[dict[str, float]]] = defaultdict(
+            lambda: deque(maxlen=rate_window))
+        self._session_outcomes: dict[str, deque[float]] = defaultdict(
+            lambda: deque(maxlen=rate_window))
+
+    def observe_turn(
+        self,
+        mandate_id: str,
+        *,
+        escalated: bool,
+        guardrail_blocked: bool,
+        low_confidence: bool,
+        sentiment: float,
+        agreed_utility: float | None = None,
+    ) -> None:
+        """Record one completed turn's outcome. Call once per turn, before
+        evaluate_and_enforce."""
+        outcomes = self._turn_outcomes[mandate_id]
+        outcomes.append({
+            "escalated": 1.0 if escalated else 0.0,
+            "guardrail_blocked": 1.0 if guardrail_blocked else 0.0,
+            "low_confidence": 1.0 if low_confidence else 0.0,
+        })
+        n = len(outcomes)
+        self.monitor.record(mandate_id, "escalation_rate",
+                            sum(o["escalated"] for o in outcomes) / n)
+        self.monitor.record(mandate_id, "guardrail_block_rate",
+                            sum(o["guardrail_blocked"] for o in outcomes) / n)
+        self.monitor.record(mandate_id, "nlu_low_confidence_rate",
+                            sum(o["low_confidence"] for o in outcomes) / n)
+        # Raw per-turn reading, not a window average: the z-score check
+        # (min_z) flags a turn whose sentiment is anomalous relative to
+        # this mandate's own history; the flat `min` floor also catches any
+        # single very negative turn. Deliberately conservative.
+        self.monitor.record(mandate_id, "sentiment_mean", sentiment)
+        if agreed_utility is not None:
+            self.monitor.record(mandate_id, "avg_agreed_utility", agreed_utility)
+
+    def observe_session_terminal(self, mandate_id: str, final_state: str) -> None:
+        """Record one concluded session's outcome (call from a SessionTerminal
+        handler). ``written_back`` counts as a successful conclusion."""
+        outcomes = self._session_outcomes[mandate_id]
+        outcomes.append(1.0 if final_state == "written_back" else 0.0)
+        self.monitor.record(mandate_id, "conclusion_rate",
+                            sum(outcomes) / len(outcomes))
+
+    async def on_session_terminal(self, event: SessionTerminal) -> None:
+        assert event.session_id is not None
+        session = await self._repo.load(event.session_id)
+        self.observe_session_terminal(session.mandate_id, event.final_state)
+        await self.evaluate_and_enforce(session.mandate_id)
 
     async def evaluate_and_enforce(self, mandate_id: str) -> list[DriftAlarm]:
         alarms = self.monitor.evaluate(mandate_id)
