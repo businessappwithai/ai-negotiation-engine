@@ -13,9 +13,11 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
 from packages.domain.models import (ContractSpace, Mandate, MandateKind,
-                                    MandateStatus)
+                                    MandateStatus, SpendCategory, Supplier,
+                                    SupplierContact)
 from packages.domain.session import SessionState
-from packages.events.types import HumanReviewResolved, MandateActivated
+from packages.events.types import (HumanReviewResolved, MandateActivated,
+                                   OpportunityApproved)
 from services.app_context import AppContext, build_app_context
 from services.orchestrator.machine import transition
 from services.orchestrator.repository import NotFound
@@ -38,6 +40,19 @@ class ApproveMandateRequest(BaseModel):
 class ResolveReviewRequest(BaseModel):
     action: str  # "resume" | "abort"
     resolver: str
+
+
+class CreateSupplierRequest(BaseModel):
+    id: str
+    tenant_id: str
+    legal_name: str
+    erp_vendor_ids: dict[str, str] = {}
+    contacts: list[SupplierContact] = []
+    category: SpendCategory = SpendCategory.OTHER
+    annual_spend: Decimal = Decimal(0)
+    current_payment_terms_days: int = 30
+    country: str = ""
+    risk_flags: list[str] = []
 
 
 def create_app(ctx: AppContext | None = None) -> FastAPI:
@@ -101,12 +116,76 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
         await ctx.repo.save_mandate(mandate)
         return mandate
 
+    @app.post("/v1/suppliers", status_code=201)
+    async def create_supplier(body: CreateSupplierRequest):
+        """Manual supplier onboarding. Production onboards suppliers via
+        the ERP/P2P connectors (architecture §11.1, RequisitionPuller);
+        this endpoint is the buyer-console equivalent for suppliers a
+        connector hasn't synced yet."""
+        try:
+            await ctx.repo.load_supplier(body.id)
+        except NotFound:
+            pass
+        else:
+            raise HTTPException(409, f"supplier {body.id!r} already exists")
+        supplier = Supplier(**body.model_dump())
+        await ctx.repo.save_supplier(supplier)
+        return supplier
+
+    @app.get("/v1/suppliers/{supplier_id}")
+    async def get_supplier(supplier_id: str):
+        try:
+            return await ctx.repo.load_supplier(supplier_id)
+        except NotFound:
+            raise HTTPException(404, "supplier not found") from None
+
     @app.post("/v1/mandates/{mandate_id}/scan")
     async def scan_mandate(mandate_id: str):
         """Run the opportunity miner over the mandate's supplier cohort."""
         mandate = await _mandate(ctx, mandate_id)
         candidates = await ctx.miner.scan(mandate)
         return {"candidates": [c.model_dump(mode="json") for c in candidates]}
+
+    @app.post("/v1/mandates/{mandate_id}/opportunities/{supplier_id}/approve",
+              status_code=201)
+    async def approve_opportunity(mandate_id: str, supplier_id: str):
+        """Turn a scanned candidate into a live negotiation session.
+
+        This is the step /scan alone can't do: /scan only scores and
+        reports candidates, it never starts a negotiation. Approving one
+        publishes OpportunityApproved, which SessionStarter picks up to
+        create the session (and, per the verification gate, only actually
+        sends outreach once the supplier clears SupplierVerifier).
+        """
+        mandate = await _mandate(ctx, mandate_id)
+        if mandate.status != MandateStatus.ACTIVE:
+            raise HTTPException(409, f"mandate is {mandate.status.value}, not active")
+        if supplier_id not in mandate.supplier_ids:
+            raise HTTPException(
+                422, f"supplier {supplier_id!r} is not in this mandate's cohort")
+        try:
+            await ctx.repo.load_supplier(supplier_id)
+        except NotFound:
+            raise HTTPException(404, "supplier not found") from None
+
+        existing = await ctx.repo.list_sessions(mandate_id=mandate_id)
+        if any(s.supplier_id == supplier_id and not s.is_terminal for s in existing):
+            raise HTTPException(
+                409, "a non-terminal session already exists for this "
+                     "mandate/supplier pair")
+
+        before_ids = {s.id for s in existing}
+        await ctx.bus.publish(OpportunityApproved(
+            tenant_id=mandate.tenant_id, mandate_id=mandate_id,
+            supplier_id=supplier_id))
+        after = await ctx.repo.list_sessions(mandate_id=mandate_id)
+        created = [s for s in after
+                  if s.id not in before_ids and s.supplier_id == supplier_id]
+        if not created:
+            # Shouldn't happen: SessionStarter always creates the session
+            # before any verification branching, given the guards above.
+            raise HTTPException(500, "session was not created")
+        return created[0]
 
     @app.get("/v1/mandates/{mandate_id}/sessions")
     async def list_sessions(mandate_id: str):

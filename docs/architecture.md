@@ -516,6 +516,11 @@ scoped subset over WebSocket for live chat.
 POST   /v1/mandates                       create draft mandate (contract space, cohort, playbook)
 POST   /v1/mandates/{id}:approve          human sign-off → ACTIVE (dual-control)
 POST   /v1/mandates/{id}:pause            pause mandate (also invoked by drift rollback)
+POST   /v1/suppliers                      register a supplier (manual onboarding; connectors do this in prod)
+GET    /v1/suppliers/{id}                 fetch a registered supplier
+POST   /v1/mandates/{id}/scan             score the mandate's supplier cohort for negotiable opportunities
+POST   /v1/mandates/{id}/opportunities/{supplier_id}:approve
+                                          turn a scanned candidate into a live negotiation session
 GET    /v1/mandates/{id}/sessions         list sessions + states + savings-to-date
 GET    /v1/sessions/{id}                  full session detail incl. transcript & offers
 GET    /v1/sessions/{id}/audit            replayable audit trail for one negotiation

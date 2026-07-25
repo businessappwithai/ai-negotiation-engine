@@ -56,6 +56,164 @@ async def _save_mandate_and_supplier(ctx, mandate=None, supplier=None):
     return mandate, supplier
 
 
+def supplier_body(**overrides):
+    body = {
+        "id": "sup-new",
+        "tenant_id": "tenant-1",
+        "legal_name": "New Supplies Co",
+        "annual_spend": "250000",
+        "current_payment_terms_days": 30,
+        "contacts": [{"name": "Jordan Lee", "email": "jordan@acme.example",
+                     "verified": True}],
+    }
+    body.update(overrides)
+    return body
+
+
+# -- supplier endpoints -------------------------------------------------------
+
+
+def test_create_supplier_success():
+    client, ctx = make_client()
+    resp = client.post("/v1/suppliers", json=supplier_body())
+    assert resp.status_code == 201
+    assert resp.json()["legal_name"] == "New Supplies Co"
+
+
+def test_create_supplier_rejects_duplicate_id():
+    client, ctx = make_client()
+    assert client.post("/v1/suppliers", json=supplier_body()).status_code == 201
+    resp = client.post("/v1/suppliers", json=supplier_body())
+    assert resp.status_code == 409
+
+
+def test_get_supplier_success_and_404():
+    client, ctx = make_client()
+    client.post("/v1/suppliers", json=supplier_body())
+    assert client.get("/v1/suppliers/sup-new").status_code == 200
+    assert client.get("/v1/suppliers/does-not-exist").status_code == 404
+
+
+# -- opportunity approval (candidate -> live session) --------------------------
+
+
+def test_approve_opportunity_requires_active_mandate():
+    client, ctx = make_client()
+    import asyncio
+    mandate, supplier = asyncio.run(_save_mandate_and_supplier(
+        ctx, mandate=make_mandate(status=MandateStatus.PENDING_APPROVAL)))
+
+    resp = client.post(f"/v1/mandates/{mandate.id}/opportunities/{supplier.id}/approve")
+
+    assert resp.status_code == 409
+
+
+def test_approve_opportunity_requires_supplier_in_cohort():
+    client, ctx = make_client()
+    import asyncio
+    mandate, _ = asyncio.run(_save_mandate_and_supplier(ctx))  # cohort = ["sup-1"]
+
+    resp = client.post(f"/v1/mandates/{mandate.id}/opportunities/sup-outsider/approve")
+
+    assert resp.status_code == 422
+
+
+def test_approve_opportunity_requires_registered_supplier():
+    client, ctx = make_client()
+    import asyncio
+    mandate = make_mandate()
+    mandate.supplier_ids = ["sup-unregistered"]
+    asyncio.run(ctx.repo.save_mandate(mandate))
+
+    resp = client.post(
+        f"/v1/mandates/{mandate.id}/opportunities/sup-unregistered/approve")
+
+    assert resp.status_code == 404
+
+
+def test_approve_opportunity_creates_session():
+    client, ctx = make_client()
+    import asyncio
+    mandate, supplier = asyncio.run(_save_mandate_and_supplier(ctx))
+
+    resp = client.post(f"/v1/mandates/{mandate.id}/opportunities/{supplier.id}/approve")
+
+    assert resp.status_code == 201
+    body = resp.json()
+    assert body["mandate_id"] == mandate.id
+    assert body["supplier_id"] == supplier.id
+    assert body["state"] == "awaiting_supplier"  # supplier has a verified contact
+
+
+def test_approve_opportunity_rejects_duplicate_active_session():
+    client, ctx = make_client()
+    import asyncio
+    mandate, supplier = asyncio.run(_save_mandate_and_supplier(ctx))
+    first = client.post(f"/v1/mandates/{mandate.id}/opportunities/{supplier.id}/approve")
+    assert first.status_code == 201
+
+    second = client.post(f"/v1/mandates/{mandate.id}/opportunities/{supplier.id}/approve")
+
+    assert second.status_code == 409
+
+
+def test_approve_opportunity_escalates_unverified_supplier_without_creating_a_negotiable_session():
+    client, ctx = make_client()
+    import asyncio
+    unverified = make_supplier()
+    for c in unverified.contacts:
+        c.verified = False
+    mandate, supplier = asyncio.run(
+        _save_mandate_and_supplier(ctx, supplier=unverified))
+
+    resp = client.post(f"/v1/mandates/{mandate.id}/opportunities/{supplier.id}/approve")
+
+    assert resp.status_code == 201
+    assert resp.json()["state"] == "escalated_human"
+
+
+def test_full_live_flow_supplier_to_mandate_to_session_via_http():
+    """End-to-end: register a supplier, create + approve a mandate, scan,
+    approve the opportunity, and confirm the resulting session is reachable
+    through the portal API too -- the gap flagged after the /qa pass."""
+    from services.portal.app import create_app as create_portal_app
+    gateway, ctx = make_client()
+    portal = TestClient(create_portal_app(ctx))
+
+    assert gateway.post("/v1/suppliers", json=supplier_body(
+        id="sup-e2e", annual_spend="400000", current_payment_terms_days=30,
+    )).status_code == 201
+
+    mandate_resp = gateway.post("/v1/mandates", json=mandate_body(
+        id="mand-e2e", supplier_ids=["sup-e2e"]))
+    assert mandate_resp.status_code == 201
+
+    approve_resp = gateway.post("/v1/mandates/mand-e2e/approve",
+                                json={"approver": "pat@buyer.example"})
+    assert approve_resp.status_code == 200
+    assert approve_resp.json()["status"] == "active"
+
+    scan_resp = gateway.post("/v1/mandates/mand-e2e/scan")
+    assert scan_resp.status_code == 200
+    assert len(scan_resp.json()["candidates"]) == 1  # big DPO gap qualifies it
+
+    approve_opp = gateway.post(
+        "/v1/mandates/mand-e2e/opportunities/sup-e2e/approve")
+    assert approve_opp.status_code == 201
+    session_id = approve_opp.json()["id"]
+    assert approve_opp.json()["state"] == "awaiting_supplier"
+
+    # The session created via the gateway is reachable from the portal.
+    portal_get = portal.get(f"/portal/v1/session/{session_id}")
+    assert portal_get.status_code == 200
+    assert portal_get.json()["state"] == "awaiting_supplier"
+    assert len(portal_get.json()["messages"]) == 1  # opening outreach
+
+    message_resp = portal.post(f"/portal/v1/session/{session_id}/messages",
+                               json={"text": "We'd like to discuss terms."})
+    assert message_resp.status_code == 202
+
+
 def test_approve_mandate_activates_and_computes_spend_scope():
     client, ctx = make_client()
     import asyncio
