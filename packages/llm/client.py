@@ -48,8 +48,11 @@ class AnthropicLlmClient:
     (``additionalProperties: false`` on every object).
     """
 
-    def __init__(self, model: str = "claude-opus-4-8", client=None,
+    def __init__(self, model: str, client=None,
                  max_tokens: int = 4096) -> None:
+        """``model`` has no default on purpose: a hardcoded default model id
+        goes stale the moment it's superseded, silently. Callers must name
+        the model explicitly (e.g. "claude-opus-5")."""
         if client is None:
             import anthropic  # optional dependency: pip install .[llm]
             client = anthropic.AsyncAnthropic()

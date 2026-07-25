@@ -8,8 +8,9 @@ from packages.events.types import OpportunityApproved, SupplierMessageReceived
 from packages.llm.client import FakeLlmClient
 from services.app_context import build_app_context
 from services.audit.replay import replay_session
-from tests.helpers import (accept_option_ctx_payload, counter_ctx_payload,
-                           fixed_now, make_mandate, make_supplier)
+from tests.helpers import (SUFFICIENT_SPEND_SCOPE, accept_option_ctx_payload,
+                           counter_ctx_payload, fixed_now, make_mandate,
+                           make_supplier)
 
 
 @pytest.fixture
@@ -19,7 +20,7 @@ def ctx(tmp_path):
 
 
 async def run_negotiation(ctx) -> str:
-    identity = ctx.identity.issue("tenant-1", [make_mandate().kind], Decimal(0))
+    identity = ctx.identity.issue("tenant-1", [make_mandate().kind], SUFFICIENT_SPEND_SCOPE)
     mandate = make_mandate(agent_identity=identity.id)
     await ctx.repo.save_mandate(mandate)
     await ctx.repo.save_supplier(make_supplier())

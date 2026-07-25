@@ -19,9 +19,10 @@ from packages.connectors.fake import FakeProcurementConnector
 from packages.events.bus import InMemoryEventBus
 from packages.events.types import (AgreementReached, ContractGenerated,
                                    ErpWritebackConfirmed, OpportunityApproved,
-                                   SessionCreated, SignatureCompleted,
-                                   SignatureDeclined, SignatureRequested,
-                                   SupplierMessageReceived)
+                                   SessionCreated, SessionTerminal,
+                                   SignatureCompleted, SignatureDeclined,
+                                   SignatureRequested, SupplierMessageReceived,
+                                   SupplierVerificationFailed, SupplierVerified)
 from packages.identity.machine import InMemoryIdentityService
 from packages.llm.client import FakeLlmClient, LlmClient
 from services import paths
@@ -79,7 +80,7 @@ def build_app_context(
     playbooks = PlaybookRegistry(paths.PLAYBOOKS_DIR)
     engine = DecisionEngine()
     guardrails = GuardrailService(
-        identity,
+        identity, repo,
         today_fn=(lambda: now_fn().date()) if now_fn else None,
     )
     llm = llm_client or FakeLlmClient()
@@ -90,20 +91,22 @@ def build_app_context(
     doc_store = LocalDocumentStore(var_dir or paths.VAR_DIR / "documents")
     market_data = MarketDataService()
 
+    governance = GovernanceService(repo, bus, DriftMonitor())
     starter = SessionStarter(repo, playbooks, nlg, bus, now_fn=now_fn)
     turn_handler = TurnHandler(repo, nlu, engine, guardrails, nlg,
-                               playbooks, bus, audit, now_fn=now_fn)
+                               playbooks, bus, audit, governance, now_fn=now_fn)
     lifecycle = LifecycleHandler(repo, bus)
     contract_generator = ContractGeneratorWorker(doc_store, paths.TEMPLATES_DIR, bus)
     signature_router = SignatureRouterWorker(esign, bus, auto_complete=True)
     erp_writeback = ErpWritebackWorker(connector, repo, bus)
     supplier_verifier = SupplierVerifierWorker(repo, bus)
     miner = OpportunityMiner(repo, bus)
-    governance = GovernanceService(repo, bus, DriftMonitor())
 
     # -- wiring (order matters: lifecycle transitions before dependent workers)
     bus.subscribe(OpportunityApproved, starter.on_opportunity_approved)
     bus.subscribe(SessionCreated, supplier_verifier.handle)
+    bus.subscribe(SupplierVerified, starter.on_supplier_verified)
+    bus.subscribe(SupplierVerificationFailed, starter.on_supplier_verification_failed)
     bus.subscribe(SupplierMessageReceived, turn_handler.on_supplier_message)
     bus.subscribe(AgreementReached, contract_generator.handle)
     bus.subscribe(ContractGenerated, lifecycle.on_contract_generated)
@@ -113,6 +116,7 @@ def build_app_context(
     bus.subscribe(SignatureCompleted, erp_writeback.handle)
     bus.subscribe(SignatureDeclined, lifecycle.on_signature_declined)
     bus.subscribe(ErpWritebackConfirmed, lifecycle.on_erp_writeback_confirmed)
+    bus.subscribe(SessionTerminal, governance.on_session_terminal)
 
     return AppContext(
         bus=bus, repo=repo, audit=audit, identity=identity,

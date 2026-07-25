@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import enum
 from datetime import datetime
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
@@ -67,6 +68,12 @@ class NegotiationSession(BaseModel):
     agreed_offer: Offer | None = None
     escalation_reason: str | None = None
     version: int = 0  # optimistic concurrency; bumped on every transition
+    # Bounded record of recently-processed inbound event_ids, so a
+    # redelivered SupplierMessageReceived (at-least-once bus) doesn't get
+    # reprocessed as a new turn once the session is back in
+    # AWAITING_SUPPLIER (the state guard alone can't tell a duplicate from
+    # a genuinely new message at that point).
+    processed_event_ids: list[UUID] = Field(default_factory=list)
 
     @property
     def is_terminal(self) -> bool:

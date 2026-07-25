@@ -58,11 +58,20 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
     @app.post("/v1/mandates/{mandate_id}/approve")
     async def approve_mandate(mandate_id: str, body: ApproveMandateRequest):
         mandate = await _mandate(ctx, mandate_id)
-        # Dual control: activation issues a scoped machine identity (§14).
+        # Dual control: activation issues a scoped machine identity (§14),
+        # scoped to the total annual spend of the mandate's supplier cohort —
+        # the ceiling the approver is actually signing off on.
+        cohort_spend = Decimal(0)
+        for supplier_id in mandate.supplier_ids:
+            try:
+                supplier = await ctx.repo.load_supplier(supplier_id)
+            except NotFound:
+                continue
+            cohort_spend += supplier.annual_spend
         identity = ctx.identity.issue(
             tenant_id=mandate.tenant_id,
             allowed_mandate_kinds=[mandate.kind],
-            max_annual_spend_scope=Decimal(0),
+            max_annual_spend_scope=cohort_spend,
         )
         mandate.status = MandateStatus.ACTIVE
         mandate.approver = body.approver

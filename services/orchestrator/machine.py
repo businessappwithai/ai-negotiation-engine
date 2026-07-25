@@ -9,7 +9,7 @@ from packages.domain.session import NegotiationSession
 from packages.domain.session import SessionState as S
 
 LEGAL_TRANSITIONS: dict[S, set[S]] = {
-    S.CREATED:            {S.OUTREACH_SENT, S.ABORTED},
+    S.CREATED:            {S.OUTREACH_SENT, S.ESCALATED_HUMAN, S.ABORTED},
     S.OUTREACH_SENT:      {S.AWAITING_SUPPLIER, S.ABORTED},
     S.AWAITING_SUPPLIER:  {S.PROCESSING_REPLY, S.EXPIRED, S.ABORTED},
     S.PROCESSING_REPLY:   {S.COUNTER_PROPOSED, S.AGREEMENT_REACHED,

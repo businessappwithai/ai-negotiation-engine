@@ -4,9 +4,8 @@
 >
 > This document translates the product research in `ai-negotiation.md` into a concrete,
 > buildable system architecture. It defines the service topology, domain model, core
-> algorithms, integration plumbing, and governance controls, and includes structural
-> ("plumbing") code intended to be lifted directly into the codebase as the skeleton for
-> detailed development.
+> algorithms, integration plumbing, and governance controls, and links to the canonical
+> source files for each component rather than duplicating their code here.
 
 ---
 
@@ -184,225 +183,24 @@ Canonical entities, expressed as Python (`pydantic`) models. These are the singl
 of truth for service payloads; other languages generate bindings from the same JSON
 Schema export.
 
-```python
-# packages/domain/models.py
-"""Canonical domain model for the negotiation engine.
+**Canonical types** — `Supplier`, `SupplierContact`, `SpendCategory`, `TermType`,
+`TermBound`, `ContractSpace`, `Offer`, `MandateKind`, `MandateStatus`, `Mandate` —
+live in [`packages/domain/models.py`](../packages/domain/models.py). `TermBound`
+carries the closed `[reservation, target]` range for one negotiable variable
+(reservation = walk-away value, utility 0.0; target = ideal outcome, utility 1.0);
+`ContractSpace` is the complete pre-approved space of offers the agent may make,
+enforced as a hard invariant by the Guardrail Service (§14).
 
-All services communicate exclusively in these types (or events wrapping them).
-Connector adapters translate vendor payloads (Ariba, Coupa, ...) into these.
-"""
-from __future__ import annotations
+**Session aggregate** — `SessionState`, `Channel`, `MessageDirection`,
+`TranscriptMessage`, `NegotiationSession` — live in
+[`packages/domain/session.py`](../packages/domain/session.py). `NegotiationSession`
+is the aggregate root: persisted after every transition, replayable from the audit
+log (§14.2).
 
-import enum
-from datetime import datetime, date
-from decimal import Decimal
-from uuid import UUID
-
-from pydantic import BaseModel, Field
-
-
-# ---------------------------------------------------------------------------
-# Identifiers
-# ---------------------------------------------------------------------------
-
-class TenantId(str): ...
-class SupplierId(str): ...
-class MandateId(str): ...
-class SessionId(str): ...
-class AgentIdentityId(str): ...   # verified machine identity (§14)
-
-
-# ---------------------------------------------------------------------------
-# Suppliers & spend
-# ---------------------------------------------------------------------------
-
-class SpendCategory(str, enum.Enum):
-    SAAS = "saas"
-    LOGISTICS = "logistics"
-    FACILITIES = "facilities"
-    MARKETING = "marketing"
-    MRO = "mro"
-    SERVICES = "services"
-    OTHER = "other"
-
-
-class Supplier(BaseModel):
-    id: SupplierId
-    tenant_id: TenantId
-    erp_vendor_ids: dict[str, str]          # {"ariba": "V-123", "s4hana": "0000456"}
-    legal_name: str
-    contacts: list[SupplierContact]
-    category: SpendCategory
-    annual_spend: Decimal
-    current_payment_terms_days: int          # e.g. 30 for Net-30
-    country: str
-    risk_flags: list[str] = []               # sanctions, KYC gaps, etc.
-
-
-class SupplierContact(BaseModel):
-    name: str
-    email: str
-    role: str | None = None
-    verified: bool = False                   # set by the Supplier Verifier worker
-
-
-# ---------------------------------------------------------------------------
-# Negotiable terms & the bounded Contract Space
-# ---------------------------------------------------------------------------
-
-class TermType(str, enum.Enum):
-    UNIT_PRICE_DISCOUNT_PCT = "unit_price_discount_pct"
-    PAYMENT_TERMS_DAYS = "payment_terms_days"          # DPO
-    EARLY_PAY_DISCOUNT_PCT = "early_pay_discount_pct"
-    REBATE_TIER_PCT = "rebate_tier_pct"
-    REBATE_VOLUME_THRESHOLD = "rebate_volume_threshold"
-    CONTRACT_LENGTH_MONTHS = "contract_length_months"
-    SLA_CREDIT_PCT = "sla_credit_pct"
-    SHIPPING_LIABILITY_LIMIT = "shipping_liability_limit"
-    PREFERRED_VENDOR_STATUS = "preferred_vendor_status"  # boolean-ish term
-
-
-class TermBound(BaseModel):
-    """Closed bounds for a single negotiable variable.
-
-    ``reservation`` is the walk-away value (BATNA edge, utility 0.0);
-    ``target`` is the ideal strategic outcome (utility 1.0).
-    """
-    term: TermType
-    reservation: Decimal
-    target: Decimal
-    step: Decimal                            # smallest concession granularity
-    weight: Decimal                          # w_i; all weights in a mandate sum to 1
-
-    def contains(self, value: Decimal) -> bool:
-        lo, hi = sorted((self.reservation, self.target))
-        return lo <= value <= hi
-
-
-class ContractSpace(BaseModel):
-    """The complete, pre-approved space of offers the agent may make.
-
-    Nothing outside this space can ever be proposed or accepted; the
-    Guardrail Service enforces this as a hard invariant (§14).
-    """
-    bounds: list[TermBound]
-    joint_constraints: list[str] = []        # CEL/JSONLogic expressions across terms,
-                                             # e.g. "payment_terms_days >= 60 implies
-                                             #       early_pay_discount_pct <= 1.5"
-
-    def term_bound(self, term: TermType) -> TermBound:
-        return next(b for b in self.bounds if b.term == term)
-
-
-class Offer(BaseModel):
-    """A concrete assignment of every negotiable term — one point x⃗ in the space."""
-    terms: dict[TermType, Decimal]
-    utility: Decimal | None = None           # U(x⃗) as computed by the decision core
-    rationale_key: str | None = None         # links to argumentation model used
-
-
-# ---------------------------------------------------------------------------
-# Mandates: what the agent is authorized to negotiate
-# ---------------------------------------------------------------------------
-
-class MandateKind(str, enum.Enum):
-    PAYMENT_TERMS = "payment_terms"
-    DISCOUNT_RENEWAL = "discount_renewal"
-    REBATE = "rebate"
-    SPOT_BUY = "spot_buy"
-    MNA_ALIGNMENT = "mna_alignment"
-
-
-class MandateStatus(str, enum.Enum):
-    DRAFT = "draft"
-    PENDING_APPROVAL = "pending_approval"    # awaits human sign-off on Contract Space
-    ACTIVE = "active"
-    PAUSED = "paused"                        # e.g. drift alarm rollback (§15)
-    COMPLETED = "completed"
-    CANCELLED = "cancelled"
-
-
-class Mandate(BaseModel):
-    """A signed-off authorization for the engine to negotiate a scope of spend."""
-    id: MandateId
-    tenant_id: TenantId
-    kind: MandateKind
-    status: MandateStatus
-    playbook_id: str                         # which Negotiation Stack playbook to run
-    supplier_ids: list[SupplierId]           # cohort (may be thousands)
-    contract_space: ContractSpace
-    valid_until: date
-    approver: str                            # human who signed off the space
-    agent_identity: AgentIdentityId
-    escalation_policy_id: str
-```
-
-```python
-# packages/domain/session.py
-"""Negotiation session aggregate — the unit of long-lived state."""
-from __future__ import annotations
-
-import enum
-from datetime import datetime
-
-from pydantic import BaseModel
-
-from .models import (Mandate, Offer, SessionId, Supplier, SupplierId, TermType)
-
-
-class SessionState(str, enum.Enum):
-    CREATED = "created"
-    OUTREACH_SENT = "outreach_sent"
-    AWAITING_SUPPLIER = "awaiting_supplier"
-    PROCESSING_REPLY = "processing_reply"
-    COUNTER_PROPOSED = "counter_proposed"
-    ESCALATED_HUMAN = "escalated_human"
-    AGREEMENT_REACHED = "agreement_reached"
-    CONTRACT_GENERATED = "contract_generated"
-    SENT_FOR_SIGNATURE = "sent_for_signature"
-    SIGNED = "signed"
-    WRITTEN_BACK = "written_back"            # terminal (success)
-    DECLINED = "declined"                    # terminal (supplier walked away)
-    EXPIRED = "expired"                      # terminal (deadline passed)
-    ABORTED = "aborted"                      # terminal (mandate paused/cancelled)
-
-
-class Channel(str, enum.Enum):
-    PORTAL_CHAT = "portal_chat"
-    EMAIL = "email"
-
-
-class MessageDirection(str, enum.Enum):
-    INBOUND = "inbound"    # supplier → engine
-    OUTBOUND = "outbound"  # engine → supplier
-
-
-class TranscriptMessage(BaseModel):
-    at: datetime
-    direction: MessageDirection
-    channel: Channel
-    raw_text: str
-    context_vector_id: str | None = None     # inbound: link to NLU extraction
-    offer_ids: list[str] = []                # outbound: MESO options presented
-
-
-class NegotiationSession(BaseModel):
-    """Aggregate root. Persisted after every transition; replayable from events."""
-    id: SessionId
-    mandate_id: str
-    supplier_id: SupplierId
-    state: SessionState
-    round: int = 0                            # bargaining round counter
-    max_rounds: int = 12
-    deadline: datetime
-    transcript: list[TranscriptMessage] = []
-    offers_made: list[Offer] = []             # engine's own offers, in order
-    supplier_positions: list[Offer] = []      # inferred supplier asks, in order
-    current_meso: list[Offer] = []            # the live 3-option package, if any
-    agreed_offer: Offer | None = None
-    escalation_reason: str | None = None
-    version: int = 0                          # optimistic concurrency
-```
+These files are the source of truth for field names and types — read them directly
+rather than trusting a code sample here; a duplicated copy in this document has
+drifted from the implementation before and is exactly the failure mode this section
+used to invite.
 
 **Storage:** PostgreSQL. Sessions and mandates as JSONB-backed aggregates with relational
 indexes on `(tenant_id, state, deadline)`; transcript messages and offers also normalized
@@ -453,57 +251,10 @@ flow:
     signature_flow: standard_two_party
 ```
 
-```python
-# services/playbook_registry/registry.py
-"""Loads, validates and versions playbooks; serves them to the orchestrator."""
-from __future__ import annotations
-
-from packages.domain.models import MandateKind
-from pydantic import BaseModel
-
-
-class ConcessionStrategyCfg(BaseModel):
-    type: str                     # "time_decay" | "tit_for_tat" | "fixed_ladder"
-    curve_exponent: float = 1.0
-    min_acceptable_utility: float
-
-
-class MesoCfg(BaseModel):
-    enabled: bool = True
-    options_per_round: int = 3
-    min_utility_spread: float = 0.0
-    max_term_overlap: int = 1
-
-
-class EscalationCfg(BaseModel):
-    triggers: list[dict | str]
-
-
-class Playbook(BaseModel):
-    id: str
-    kind: MandateKind
-    opening_script: str
-    argumentation_models: list[str]
-    concession: ConcessionStrategyCfg
-    meso: MesoCfg
-    escalation: EscalationCfg
-    contract_template: str
-
-
-class PlaybookRegistry:
-    """In v1 playbooks ship as YAML in the repo, validated at CI time and
-    loaded read-only at boot. Later: DB-backed with per-tenant overrides."""
-
-    def __init__(self, playbook_dir: str) -> None:
-        self._playbooks: dict[str, Playbook] = {}
-        self._load(playbook_dir)
-
-    def get(self, playbook_id: str) -> Playbook:
-        return self._playbooks[playbook_id]
-
-    def _load(self, playbook_dir: str) -> None:
-        ...  # parse YAML → Playbook, fail fast on schema errors
-```
+Loaded and validated by [`services/playbook_registry/registry.py`](../services/playbook_registry/registry.py)
+(`Playbook`, `ConcessionStrategyCfg`, `MesoCfg`, `EscalationCfg`, `PlaybookRegistry`).
+V1 playbooks ship as YAML in `playbooks/`, validated at load time and served
+read-only; later phases move this DB-backed with per-tenant overrides.
 
 ---
 
@@ -524,94 +275,14 @@ The LLM's **only** job on the inbound path: turn unstructured supplier text into
 validated, typed `ContextVector`. It is called with structured-output constraints and its
 result is schema-validated before anything downstream sees it.
 
-```python
-# services/nlu/contracts.py
-from __future__ import annotations
-
-import enum
-from decimal import Decimal
-
-from packages.domain.models import TermType
-from pydantic import BaseModel, Field
-
-
-class SupplierIntent(str, enum.Enum):
-    ACCEPT = "accept"
-    ACCEPT_OPTION = "accept_option"          # picked one MESO option
-    COUNTER = "counter"
-    REJECT = "reject"
-    CLARIFY = "clarify"                      # asked a question
-    STALL = "stall"                          # non-committal / delay
-    REQUEST_HUMAN = "request_human"
-    OFF_TOPIC = "off_topic"
-
-
-class ExtractedTerm(BaseModel):
-    term: TermType
-    value: Decimal
-    confidence: float = Field(ge=0.0, le=1.0)
-    source_span: str                         # verbatim text the value came from
-
-
-class ContextVector(BaseModel):
-    """Structured interpretation of one inbound supplier message.
-
-    This is the ONLY artifact the LLM contributes to decision-making, and it
-    carries no authority: the decision core independently validates every
-    extracted number against the transcript and the contract space.
-    """
-    intent: SupplierIntent
-    accepted_option_index: int | None = None  # which MESO option, if intent=ACCEPT_OPTION
-    extracted_terms: list[ExtractedTerm] = []
-    sentiment: float = Field(ge=-1.0, le=1.0)
-    posture: str                              # "cooperative" | "competitive" | "neutral"
-    constraints_mentioned: list[str] = []     # e.g. "cash flow pressure in Q3"
-    legal_language_detected: bool = False
-    ambiguity_flags: list[str] = []           # anything the parser was unsure about
-    model_id: str                             # which LLM produced this
-    prompt_version: str
-```
-
-```python
-# services/nlu/service.py
-from __future__ import annotations
-
-from packages.domain.session import NegotiationSession
-from .contracts import ContextVector
-
-
-class NluService:
-    """Wraps the LLM provider. Stateless; all context passed per-call."""
-
-    def __init__(self, llm_client, prompt_store, schema_validator) -> None:
-        self._llm = llm_client
-        self._prompts = prompt_store          # versioned prompt templates
-        self._validate = schema_validator
-
-    async def interpret(
-        self,
-        session: NegotiationSession,
-        inbound_text: str,
-    ) -> ContextVector:
-        """Parse supplier text into a ContextVector.
-
-        Contract:
-        - MUST return schema-valid output or raise NluParseError (→ retry,
-          then escalate to human; never guess).
-        - MUST NOT be given tools, write access, or the contract space
-          bounds (it cannot leak what it does not know).
-        """
-        prompt = self._prompts.render(
-            "nlu/interpret",
-            transcript_tail=session.transcript[-6:],
-            current_meso=session.current_meso,
-            inbound_text=inbound_text,
-        )
-        raw = await self._llm.structured_completion(
-            prompt, output_schema=ContextVector.model_json_schema()
-        )
-        return self._validate(ContextVector, raw)
-```
+`ContextVector`, `SupplierIntent`, `ExtractedTerm` are defined in
+[`services/nlu/contracts.py`](../services/nlu/contracts.py) — the ONLY artifact the LLM
+contributes to decision-making, and it carries no authority: the decision core
+independently validates every extracted number against the transcript and the contract
+space. `NluService` (in [`services/nlu/service.py`](../services/nlu/service.py)) wraps
+the LLM provider: it renders a versioned Jinja prompt from the session transcript,
+requests a structured completion, and raises `NluParseError` on any schema-validation
+failure or LLM error — callers must escalate to a human on that error, never guess.
 
 > **Key security property:** the NLU prompt context deliberately excludes reservation
 > values, weights, and bounds. A prompt-injection attack in supplier text can at worst
@@ -620,35 +291,14 @@ class NluService:
 
 ### 7.2 NLG Service — outbound rendering
 
-```python
-# services/nlg/service.py
-from __future__ import annotations
-
-from packages.domain.models import Offer
-from services.decision.contracts import Decision
-
-
-class NlgService:
-    """Renders decisions into supplier-facing language.
-
-    Two modes per playbook:
-    - scripted: Jinja templates only (legally approved verbatim text)
-    - generative: LLM paraphrases WITHIN a template scaffold; output is
-      post-checked so that every number in the text exactly matches the
-      decision's offer terms (no hallucinated figures can ship).
-    """
-
-    def __init__(self, llm_client, template_store, number_checker) -> None: ...
-
-    async def render(self, decision: Decision, argumentation_context: dict) -> str:
-        text = await self._compose(decision, argumentation_context)
-        self._number_checker.assert_terms_match(text, decision.offers)
-        return text
-```
-
-The `number_checker` is a small deterministic verifier: it extracts all numerals/
-percentages/dates from the candidate text and asserts a 1:1 match to the decision
-payload. **Any mismatch fails closed** (falls back to fully scripted rendering).
+`NlgService` ([`services/nlg/service.py`](../services/nlg/service.py)) renders decisions
+into supplier-facing language. V1 runs scripted-only (Jinja templates with legally
+approved text); generative paraphrasing is designed to plug in later behind the same
+gate. Every render call passes through `assert_terms_match`
+([`services/nlg/number_checker.py`](../services/nlg/number_checker.py)): a small
+deterministic verifier that extracts every numeral in the candidate text and asserts a
+1:1 match to the decision's offer terms. **Any mismatch fails closed** (raises rather
+than shipping the text).
 
 ---
 
@@ -660,318 +310,56 @@ property testing, and audit replay.
 
 ### 8.1 Multi-objective utility
 
-Implements `U(x⃗) = Σ wᵢ·fᵢ(xᵢ)` with normalized per-term scaling.
-
-```python
-# packages/decision/utility.py
-from __future__ import annotations
-
-from decimal import Decimal
-
-from packages.domain.models import ContractSpace, Offer, TermBound, TermType
-
-
-def term_utility(bound: TermBound, value: Decimal) -> Decimal:
-    """f_i(x_i): linear map, reservation → 0.0, target → 1.0.
-
-    Direction-agnostic: works whether target > reservation (e.g. payment
-    days we want to raise) or target < reservation (e.g. discount we want
-    to deepen — inverted axes are captured by the bound itself).
-    Nonlinear shapes plug in later via bound.curve (v2).
-    """
-    span = bound.target - bound.reservation
-    if span == 0:
-        return Decimal(1)
-    u = (value - bound.reservation) / span
-    return max(Decimal(0), min(Decimal(1), u))
-
-
-def offer_utility(space: ContractSpace, offer: Offer) -> Decimal:
-    """U(x⃗) = Σ w_i · f_i(x_i). Requires a value for every bound term."""
-    total = Decimal(0)
-    for bound in space.bounds:
-        value = offer.terms[bound.term]
-        total += bound.weight * term_utility(bound, value)
-    return total
-
-
-def is_within_space(space: ContractSpace, offer: Offer) -> bool:
-    """Hard feasibility: every term in-bounds AND all joint constraints hold."""
-    for bound in space.bounds:
-        if bound.term not in offer.terms:
-            return False
-        if not bound.contains(offer.terms[bound.term]):
-            return False
-    return _joint_constraints_hold(space, offer)
-
-
-def _joint_constraints_hold(space: ContractSpace, offer: Offer) -> bool:
-    ...  # evaluate CEL/JSONLogic expressions against offer.terms
-```
+Implements `U(x⃗) = Σ wᵢ·fᵢ(xᵢ)` with normalized per-term scaling, in
+[`packages/decision/utility.py`](../packages/decision/utility.py) (`term_utility`,
+`offer_utility`, `is_within_space` — direction-agnostic linear map from
+`reservation → 0.0` to `target → 1.0`; hard feasibility also evaluates joint
+constraints via [`packages/decision/constraints.py`](../packages/decision/constraints.py),
+an AST-walking safe expression evaluator, never `eval`).
 
 ### 8.2 Concession scheduling
 
-```python
-# packages/decision/concession.py
-from __future__ import annotations
-
-from decimal import Decimal
-
-
-class ConcessionSchedule:
-    """Maps negotiation progress → the utility level the engine demands.
-
-    time_decay (Boulware): hold near target early, concede toward the
-    floor as rounds/deadline are consumed:
-
-        demanded_U(t) = floor + (1 - floor) * (1 - t^e)
-
-    where t ∈ [0,1] is progress (round/max_rounds, or elapsed/deadline),
-    e = curve_exponent (e > 1 ⇒ tough early), floor = min_acceptable_utility.
-    """
-
-    def __init__(self, floor: Decimal, curve_exponent: Decimal) -> None:
-        self.floor = floor
-        self.e = curve_exponent
-
-    def demanded_utility(self, progress: Decimal) -> Decimal:
-        progress = max(Decimal(0), min(Decimal(1), progress))
-        return self.floor + (Decimal(1) - self.floor) * (Decimal(1) - progress ** self.e)
-```
+`ConcessionSchedule` ([`packages/decision/concession.py`](../packages/decision/concession.py))
+maps negotiation progress to the utility level the engine demands. `time_decay`
+(Boulware-style): hold near target early, concede toward the floor as rounds/deadline
+are consumed — `demanded_U(t) = floor + (1 - floor) * (1 - t^e)`, where `t ∈ [0,1]` is
+progress, `e = curve_exponent` (`e > 1` ⇒ tough early), `floor = min_acceptable_utility`.
 
 ### 8.3 MESO generation
 
-```python
-# packages/decision/meso.py
-"""Multiple Equivalent Simultaneous Offers.
-
-Given a demanded utility level U*, produce k offers with
-U(x⃗₁) ≈ U(x⃗₂) ≈ ... ≈ U(x⃗ₖ) ≈ U*  that trade different terms against
-each other, so the supplier self-selects along their own preferences.
-"""
-from __future__ import annotations
-
-from decimal import Decimal
-from itertools import product
-
-from packages.domain.models import ContractSpace, Offer
-from .utility import is_within_space, offer_utility
-
-
-def enumerate_lattice(space: ContractSpace) -> list[Offer]:
-    """All feasible offers on the step-grid of the contract space.
-
-    Tail-spend spaces are small (≤ 5 terms × ≤ ~50 steps), so exhaustive
-    enumeration is tractable and — critically — auditable. If a space
-    exceeds the lattice budget, mandate approval fails with a clear error
-    rather than silently switching to a heuristic.
-    """
-    axes = []
-    for b in space.bounds:
-        lo, hi = sorted((b.reservation, b.target))
-        steps = []
-        v = lo
-        while v <= hi:
-            steps.append(v)
-            v += b.step
-        axes.append([(b.term, s) for s in steps])
-    lattice = [Offer(terms=dict(combo)) for combo in product(*axes)]
-    return [o for o in lattice if is_within_space(space, o)]
-
-
-def generate_meso(
-    space: ContractSpace,
-    lattice: list[Offer],
-    demanded_utility: Decimal,
-    supplier_signal: dict | None,      # inferred supplier preferences (posture, asks)
-    k: int = 3,
-    tolerance: Decimal = Decimal("0.02"),
-    min_term_diversity: int = 2,
-) -> list[Offer]:
-    """Pick k offers within ±tolerance of U*, maximizing pairwise term
-    diversity, tilted toward dimensions the supplier has shown they value.
-
-    Deterministic: sorting keys are total-ordered; same inputs ⇒ same MESO.
-    """
-    band = [o for o in lattice
-            if abs(offer_utility(space, o) - demanded_utility) <= tolerance]
-    if len(band) < k:
-        band = _nearest_by_utility(space, lattice, demanded_utility, need=k * 4)
-    return _select_diverse(band, k, min_term_diversity, supplier_signal)
-
-
-def _nearest_by_utility(space, lattice, u_star, need): ...
-def _select_diverse(band, k, min_term_diversity, supplier_signal): ...
-```
+[`packages/decision/meso.py`](../packages/decision/meso.py) (`enumerate_lattice`,
+`generate_meso`): given a demanded utility level U*, produces k offers with
+`U(x⃗₁) ≈ … ≈ U(x⃗ₖ) ≈ U*` that trade different terms against each other, so the supplier
+self-selects along their own preferences. Deterministic (total-ordered sort keys — same
+inputs always yield the same MESO, required for audit replay). The lattice enumeration
+is exhaustive over the contract space's step-grid — tractable and auditable for
+tail-spend-sized spaces — and hard-fails past `MAX_LATTICE_POINTS` rather than silently
+switching to a heuristic.
 
 ### 8.4 The decision function
 
-```python
-# services/decision/contracts.py
-from __future__ import annotations
-
-import enum
-
-from packages.domain.models import Offer
-from pydantic import BaseModel
-
-
-class DecisionAction(str, enum.Enum):
-    ACCEPT = "accept"                  # supplier's position clears demanded utility
-    PROPOSE_MESO = "propose_meso"      # present k equivalent options
-    COUNTER_SINGLE = "counter_single"  # single counter (MESO disabled/exhausted)
-    HOLD = "hold"                      # restate current offer (supplier stalling)
-    CLARIFY = "clarify"                # answer question, no new offer
-    ESCALATE = "escalate"              # route to human review queue
-    WALK_AWAY = "walk_away"            # politely end (below floor, rounds exhausted)
-
-
-class Decision(BaseModel):
-    action: DecisionAction
-    offers: list[Offer] = []            # 1 for counter/accept, k for MESO
-    escalation_reason: str | None = None
-    argumentation_model_id: str | None = None
-    inputs_hash: str                    # sha256 of (session_state, context_vector)
-                                        # → replayability & audit (§14)
-```
-
-```python
-# services/decision/engine.py
-from __future__ import annotations
-
-from decimal import Decimal
-
-from packages.decision.concession import ConcessionSchedule
-from packages.decision.meso import enumerate_lattice, generate_meso
-from packages.decision.utility import is_within_space, offer_utility
-from packages.domain.models import Mandate, Offer
-from packages.domain.session import NegotiationSession
-from services.nlu.contracts import ContextVector, SupplierIntent
-from services.playbook_registry.registry import Playbook
-from .contracts import Decision, DecisionAction
-
-
-class DecisionEngine:
-    """Deterministic. No I/O, no clock, no randomness — progress/time are
-    inputs. This is the ONLY component with authority over commercial terms."""
-
-    def decide(
-        self,
-        mandate: Mandate,
-        playbook: Playbook,
-        session: NegotiationSession,
-        ctx: ContextVector,
-        progress: Decimal,          # computed by orchestrator: rounds & deadline
-    ) -> Decision:
-        space = mandate.contract_space
-
-        # 1. Escalation triggers always win.
-        if reason := self._escalation_trigger(playbook, session, ctx):
-            return Decision(action=DecisionAction.ESCALATE,
-                            escalation_reason=reason,
-                            inputs_hash=self._hash(session, ctx))
-
-        # 2. Supplier accepted one of our live options → verify & accept.
-        if ctx.intent in (SupplierIntent.ACCEPT, SupplierIntent.ACCEPT_OPTION):
-            accepted = self._resolve_accepted_offer(session, ctx)
-            if accepted and is_within_space(space, accepted):
-                return Decision(action=DecisionAction.ACCEPT, offers=[accepted],
-                                inputs_hash=self._hash(session, ctx))
-            return Decision(action=DecisionAction.ESCALATE,
-                            escalation_reason="acceptance ambiguous or out of space",
-                            inputs_hash=self._hash(session, ctx))
-
-        # 3. Supplier countered → score their ask against the schedule.
-        schedule = ConcessionSchedule(
-            floor=Decimal(str(playbook.concession.min_acceptable_utility)),
-            curve_exponent=Decimal(str(playbook.concession.curve_exponent)),
-        )
-        demanded = schedule.demanded_utility(progress)
-
-        if ctx.intent == SupplierIntent.COUNTER:
-            supplier_offer = self._offer_from_context(session, ctx)
-            if supplier_offer and is_within_space(space, supplier_offer) \
-                    and offer_utility(space, supplier_offer) >= demanded:
-                return Decision(action=DecisionAction.ACCEPT, offers=[supplier_offer],
-                                inputs_hash=self._hash(session, ctx))
-
-        # 4. Otherwise generate the next MESO at the demanded utility level.
-        if session.round >= session.max_rounds:
-            return Decision(action=DecisionAction.WALK_AWAY,
-                            inputs_hash=self._hash(session, ctx))
-
-        lattice = enumerate_lattice(space)   # cached per-mandate in practice
-        meso = generate_meso(
-            space, lattice, demanded,
-            supplier_signal=self._supplier_signal(session, ctx),
-            k=playbook.meso.options_per_round,
-        )
-        return Decision(
-            action=DecisionAction.PROPOSE_MESO,
-            offers=meso,
-            argumentation_model_id=self._pick_argument(playbook, ctx),
-            inputs_hash=self._hash(session, ctx),
-        )
-
-    # -- helpers ------------------------------------------------------------
-    def _escalation_trigger(self, playbook, session, ctx) -> str | None:
-        if ctx.intent == SupplierIntent.REQUEST_HUMAN:
-            return "supplier_requests_human"
-        if ctx.legal_language_detected:
-            return "legal_language_detected"
-        if ctx.ambiguity_flags and any(t.confidence < 0.7 for t in ctx.extracted_terms):
-            return "low_confidence_extraction"
-        ...  # sentiment threshold, out-of-bounds ask, round limit per playbook cfg
-        return None
-
-    def _resolve_accepted_offer(self, session, ctx) -> Offer | None:
-        """An acceptance is only valid against offers WE actually made —
-        never against numbers the NLU extracted from supplier text alone."""
-        if ctx.accepted_option_index is not None and session.current_meso:
-            idx = ctx.accepted_option_index
-            if 0 <= idx < len(session.current_meso):
-                return session.current_meso[idx]
-        if len(session.current_meso) == 1:
-            return session.current_meso[0]
-        return None
-
-    def _offer_from_context(self, session, ctx) -> Offer | None:
-        """Merge extracted terms over our last offer to form the supplier's
-        implied full position; None if required terms are missing."""
-        ...
-
-    def _supplier_signal(self, session, ctx) -> dict: ...
-    def _pick_argument(self, playbook, ctx) -> str: ...
-    def _hash(self, session, ctx) -> str: ...
-```
+`DecisionAction`, `Decision` are defined in
+[`services/decision/contracts.py`](../services/decision/contracts.py). `DecisionEngine`
+([`services/decision/engine.py`](../services/decision/engine.py)) is deterministic — no
+I/O, no clock, no randomness; progress and time are inputs — and is the **only**
+component with authority over commercial terms. Order of evaluation: escalation triggers
+always win; an acceptance is only ever resolved against offers the engine itself already
+made (never against numbers the NLU extracted from supplier text alone); a supplier
+counter is scored against the concession schedule; otherwise the engine generates the
+next MESO at the demanded utility level, or walks away once rounds are exhausted.
 
 ### 8.5 Guardrail Service — defense in depth
 
 Even though the decision core is bounded by construction, a **separate** service
-re-validates every outbound decision. Two independent implementations must agree before
-anything reaches a supplier.
-
-```python
-# services/guardrail/service.py
-class GuardrailService:
-    """Final hard gate before any outbound commercial communication.
-
-    Independent re-implementation of feasibility checking (different code
-    path from packages/decision) so a single bug cannot both produce and
-    approve an out-of-bounds offer.
-    """
-
-    def check(self, mandate, session, decision) -> GuardrailVerdict:
-        checks = [
-            self._every_offer_in_space(mandate.contract_space, decision.offers),
-            self._mandate_active_and_unexpired(mandate),
-            self._session_not_terminal(session),
-            self._monotonic_concessions(session, decision),   # never retract value
-            self._rate_limits(mandate, session),              # rounds/day, spend caps
-            self._identity_valid(mandate.agent_identity),
-        ]
-        return GuardrailVerdict.combine(checks)   # any failure ⇒ block + escalate
-```
+re-validates every outbound decision — `GuardrailService`
+([`services/guardrail/service.py`](../services/guardrail/service.py)) — using an
+independent re-implementation of feasibility checking (a different code path from
+`packages/decision`, sharing only the constraint evaluator) so a single bug cannot both
+produce and approve an out-of-bounds offer. Checks: every offer in-space, mandate
+active/unexpired, session not terminal, round limit, monotonic concessions (never
+retract value already on the table), machine identity valid, and the supplier cohort's
+total annual spend within the identity's authorized scope. Any failure blocks and
+escalates.
 
 ---
 
@@ -1005,97 +393,25 @@ stateDiagram-v2
     ABORTED --> [*]
 ```
 
-```python
-# services/orchestrator/machine.py
-from __future__ import annotations
+Transition legality lives in
+[`services/orchestrator/machine.py`](../services/orchestrator/machine.py)
+(`LEGAL_TRANSITIONS`, `transition()`) — illegal transitions raise `IllegalTransition`.
+The full turn pipeline — verification-gated outreach, NLU → decision → guardrails →
+NLG → outbound/agreement/escalation, plus drift-monitor observation — is wired in
+[`services/orchestrator/handlers.py`](../services/orchestrator/handlers.py)
+(`SessionStarter`, `TurnHandler`, `LifecycleHandler`).
 
-from packages.domain.session import NegotiationSession, SessionState as S
-
-LEGAL_TRANSITIONS: dict[S, set[S]] = {
-    S.CREATED:            {S.OUTREACH_SENT, S.ABORTED},
-    S.OUTREACH_SENT:      {S.AWAITING_SUPPLIER, S.ABORTED},
-    S.AWAITING_SUPPLIER:  {S.PROCESSING_REPLY, S.EXPIRED, S.ABORTED},
-    S.PROCESSING_REPLY:   {S.COUNTER_PROPOSED, S.AGREEMENT_REACHED,
-                           S.ESCALATED_HUMAN, S.DECLINED, S.ABORTED},
-    S.COUNTER_PROPOSED:   {S.AWAITING_SUPPLIER, S.ABORTED},
-    S.ESCALATED_HUMAN:    {S.AWAITING_SUPPLIER, S.ABORTED},
-    S.AGREEMENT_REACHED:  {S.CONTRACT_GENERATED, S.ESCALATED_HUMAN, S.ABORTED},
-    S.CONTRACT_GENERATED: {S.SENT_FOR_SIGNATURE, S.ESCALATED_HUMAN, S.ABORTED},
-    S.SENT_FOR_SIGNATURE: {S.SIGNED, S.ESCALATED_HUMAN, S.ABORTED},
-    S.SIGNED:             {S.WRITTEN_BACK, S.ESCALATED_HUMAN},
-}
-
-
-class IllegalTransition(Exception): ...
-
-
-def transition(session: NegotiationSession, to: S) -> NegotiationSession:
-    if to not in LEGAL_TRANSITIONS.get(session.state, set()):
-        raise IllegalTransition(f"{session.state} → {to} (session {session.id})")
-    session.state = to
-    session.version += 1
-    return session
-```
-
-```python
-# services/orchestrator/handlers.py
-"""Turn handler: the one place the cognitive pipeline is wired together."""
-from __future__ import annotations
-
-
-class TurnHandler:
-    def __init__(self, repo, nlu, decision_engine, guardrails, nlg,
-                 playbooks, bus, audit) -> None: ...
-
-    async def on_supplier_message(self, event: "SupplierMessageReceived") -> None:
-        session = await self.repo.load(event.session_id, expected_version=None)
-        mandate = await self.repo.load_mandate(session.mandate_id)
-        playbook = self.playbooks.get(mandate.playbook_id)
-
-        transition(session, S.PROCESSING_REPLY)
-        session.transcript.append(event.as_transcript_message())
-
-        ctx = await self.nlu.interpret(session, event.raw_text)
-        decision = self.decision_engine.decide(
-            mandate, playbook, session, ctx, progress=self._progress(session))
-
-        verdict = self.guardrails.check(mandate, session, decision)
-        if not verdict.ok:
-            decision = decision.to_escalation(verdict.reason)
-
-        await self.audit.record_turn(session, ctx, decision, verdict)
-
-        match decision.action:
-            case DecisionAction.ACCEPT:
-                session.agreed_offer = decision.offers[0]
-                transition(session, S.AGREEMENT_REACHED)
-                await self.bus.publish(AgreementReached.from_session(session))
-            case DecisionAction.PROPOSE_MESO | DecisionAction.COUNTER_SINGLE \
-                 | DecisionAction.HOLD | DecisionAction.CLARIFY:
-                text = await self.nlg.render(decision, self._arg_ctx(mandate, ctx))
-                session.current_meso = decision.offers or session.current_meso
-                session.round += 1
-                transition(session, S.COUNTER_PROPOSED)
-                await self.bus.publish(OutboundMessageReady(
-                    session_id=session.id, text=text, offers=decision.offers))
-                transition(session, S.AWAITING_SUPPLIER)
-            case DecisionAction.ESCALATE:
-                session.escalation_reason = decision.escalation_reason
-                transition(session, S.ESCALATED_HUMAN)
-                await self.bus.publish(HumanReviewRequested.from_session(session))
-            case DecisionAction.WALK_AWAY:
-                text = await self.nlg.render(decision, self._arg_ctx(mandate, ctx))
-                transition(session, S.DECLINED)
-                await self.bus.publish(OutboundMessageReady(
-                    session_id=session.id, text=text, offers=[]))
-
-        await self.repo.save(session)   # optimistic-concurrency guarded
-```
-
-**Concurrency model:** one active turn per session, enforced with a per-session
-distributed lock + optimistic `version` check on save. Sessions are independent, so the
-fleet scales horizontally to the "10,000 concurrent negotiations" requirement by
-partitioning the bus on `session_id`.
+**Concurrency model:** each turn persists its `PROCESSING_REPLY` claim immediately
+(before the NLU call), so a concurrent second delivery for the same session fails fast
+on the optimistic `version` check or the state guard, rather than racing to the end of
+the pipeline; `TurnHandler` also tracks recently-processed event ids per session so a
+bus redelivery after a turn has already completed is a no-op. **Not yet built:** a real
+per-session distributed lock for the production (multi-replica, Kafka-partitioned)
+deployment — today's in-memory bus dispatches synchronously in a single process, so the
+above is sufficient there but is not itself the distributed lock this section originally
+implied already existed. Sessions are independent, so the fleet is designed to scale
+horizontally to the "10,000 concurrent negotiations" requirement by partitioning the bus
+on `session_id`.
 
 ---
 
@@ -1111,30 +427,15 @@ Idempotent workers consuming bus events. Each is a thin orchestration around con
 | `SignatureRouter` | `ContractGenerated` | create e-sign envelope, both parties; poll/webhook status | `SignatureCompleted` / `SignatureDeclined` |
 | `ErpWriteback` | `SignatureCompleted` | update vendor master payment terms / contract record in ERP & P2P | `ErpWritebackConfirmed` |
 
-```python
-# services/automation/workers/contract_generator.py
-class ContractGeneratorWorker:
-    """AgreementReached → filled contract document.
-
-    Idempotency: keyed on (session_id, agreed_offer_hash); re-delivery of
-    the event re-emits the prior ContractGenerated instead of regenerating.
-    """
-
-    async def handle(self, event: AgreementReached) -> None:
-        if existing := await self.store.find(event.session_id, event.offer_hash):
-            await self.bus.publish(ContractGenerated.from_existing(existing))
-            return
-        template = self.templates.load(event.contract_template)
-        doc = template.fill(
-            supplier=event.supplier_snapshot,
-            terms=event.agreed_offer.terms,
-            effective_date=event.effective_date,
-        )
-        stored = await self.store.put_pdf(event.session_id, doc)
-        await self.bus.publish(ContractGenerated(
-            session_id=event.session_id, document_uri=stored.uri,
-            document_sha256=stored.sha256))
-```
+Each worker in [`services/automation/workers/`](../services/automation/workers/) is a
+thin, idempotent handler around a connector or adapter call.
+`ContractGeneratorWorker` (`contract_generator.py`) is keyed on
+`(session_id, agreed_offer_hash)`: a re-delivered `AgreementReached` re-emits the prior
+`ContractGenerated` instead of regenerating. `SignatureRouterWorker`
+(`signature_router.py`), `ErpWritebackWorker` (`erp_writeback.py`, publishes
+`ErpWritebackFailed` on any connector exception rather than raising), and
+`SupplierVerifierWorker` (`supplier_verifier.py`) follow the same one-handler-per-event
+pattern.
 
 ---
 
@@ -1142,82 +443,30 @@ class ContractGeneratorWorker:
 
 ### 11.1 Connector Hub (ERP / P2P adapters)
 
-```python
-# packages/connectors/base.py
-from __future__ import annotations
-
-from abc import ABC, abstractmethod
-
-from packages.domain.models import Supplier, TenantId
-
-
-class ProcurementConnector(ABC):
-    """Canonical interface every ERP/P2P adapter implements.
-
-    Adapters own: auth (OAuth2/SAML/API-key via the secrets service), rate
-    limiting, retry/backoff, pagination, and translation vendor ⇄ canonical.
-    The core never sees a vendor payload.
-    """
-
-    vendor: str  # "ariba" | "coupa" | "workday" | "s4hana"
-
-    @abstractmethod
-    async def list_suppliers(self, tenant: TenantId, cursor: str | None
-                             ) -> tuple[list[Supplier], str | None]: ...
-
-    @abstractmethod
-    async def list_open_contracts(self, tenant: TenantId, supplier_ids: list[str]): ...
-
-    @abstractmethod
-    async def get_spend_history(self, tenant: TenantId, supplier_id: str,
-                                months: int): ...
-
-    @abstractmethod
-    async def update_payment_terms(self, tenant: TenantId, supplier_id: str,
-                                   new_terms_days: int, contract_ref: str) -> str:
-        """Write-back. Returns the vendor-side change document id (audit)."""
-
-    @abstractmethod
-    async def attach_contract_document(self, tenant: TenantId, contract_ref: str,
-                                       document_uri: str) -> str: ...
-```
-
-Concrete adapters: `connectors/ariba.py`, `connectors/coupa.py`, `connectors/workday.py`,
-`connectors/s4hana.py`. Each ships with a contract-test suite run against vendor
-sandboxes in CI; a `connectors/fake.py` in-memory implementation backs all engine tests.
+`ProcurementConnector` ([`packages/connectors/base.py`](../packages/connectors/base.py))
+is the canonical interface every ERP/P2P adapter implements — `list_suppliers`,
+`list_open_contracts`, `get_spend_history`, `update_payment_terms` (write-back, returns
+the vendor-side change document id for audit), `attach_contract_document`. Adapters own
+auth, rate limiting, retry/backoff, pagination, and vendor⇄canonical translation; the
+core never sees a vendor payload. Concrete vendor adapters (Ariba, Coupa, Workday,
+S/4HANA) are not yet built; [`packages/connectors/fake.py`](../packages/connectors/fake.py)
+is the in-memory implementation backing all current tests and local development.
 
 ### 11.2 Market Data Service
 
-Feeds the argumentation layer (index-referenced persuasion) and opportunity scoring.
-
-```python
-# services/market_data/service.py
-class MarketDataService:
-    """Caches commodity/price indexes; exposes point-in-time reads so that
-    an argument rendered on date D is reproducible in audit replay."""
-
-    async def index_value(self, index_id: str, as_of: date) -> Decimal: ...
-    async def trend(self, index_id: str, months: int) -> list[tuple[date, Decimal]]: ...
-```
+Feeds the argumentation layer (index-referenced persuasion) and opportunity scoring —
+[`services/market_data/service.py`](../services/market_data/service.py). Caches
+commodity/price indexes; exposes point-in-time reads so an argument rendered on date D
+is reproducible in audit replay.
 
 ### 11.3 Opportunity Miner
 
-```python
-# services/opportunity/miner.py
-class OpportunityMiner:
-    """Scores the supplier base for negotiable value; the top of the funnel.
-
-    v1 scoring is transparent and rule-based (auditable):
-      score = spend_weight * annual_spend_norm
-            + terms_gap_weight * (target_dpo - current_dpo)_norm
-            + renewal_proximity_weight * renewal_window_norm
-            - risk_penalty(risk_flags)
-    Candidates above threshold become draft sessions under an active
-    mandate; below-threshold suppliers are reported, not contacted.
-    """
-
-    async def scan(self, mandate: Mandate) -> list[OpportunityCandidate]: ...
-```
+[`services/opportunity/miner.py`](../services/opportunity/miner.py) (`OpportunityMiner`)
+scores the supplier base for negotiable value — the top of the funnel. V1 scoring is
+transparent and rule-based (auditable): weighted combination of normalized annual
+spend, DPO gap to target, and renewal proximity, minus a risk-flag penalty. Candidates
+above threshold are published as `OpportunityCandidateFound`; below-threshold suppliers
+are reported, never contacted.
 
 ---
 
@@ -1228,31 +477,19 @@ session) or `tenant_id` (batch/fan-out). All events share an envelope; payloads 
 canonical domain types. Events are the system of record — the audit log and all
 projections derive from them.
 
-```python
-# packages/events/envelope.py
-from __future__ import annotations
-
-from datetime import datetime
-from uuid import UUID, uuid4
-
-from pydantic import BaseModel, Field
-
-
-class EventEnvelope(BaseModel):
-    event_id: UUID = Field(default_factory=uuid4)
-    event_type: str                    # "negotiation.supplier_message_received.v1"
-    occurred_at: datetime
-    tenant_id: str
-    session_id: str | None = None
-    mandate_id: str | None = None
-    actor: str                         # machine identity or human user id
-    causation_id: UUID | None = None   # the event that caused this one
-    correlation_id: UUID | None = None # the whole negotiation thread
-    payload: dict
-    payload_schema: str                # JSON Schema ref, versioned
-```
+[`packages/events/types.py`](../packages/events/types.py) defines `BaseEvent`
+(`event_id`, `occurred_at`, `tenant_id`, `session_id`, `actor`, `causation_id`, plus an
+`event_type` property) and every concrete event as its own typed Pydantic subclass
+(`SupplierMessageReceived`, `AgreementReached`, `TurnAudited`, etc.) — not a generic
+envelope wrapping an untyped `payload` dict as an earlier draft of this document showed;
+the typed-subclass approach is what's actually implemented and gives handlers real field
+access instead of a runtime schema lookup.
 
 ### Topic & event catalog (v1)
+
+The event *names* below match the real catalog in `packages/events/types.py`; the topic
+grouping is the target Kafka layout and hasn't been built yet (delivery today is the
+in-memory synchronous bus in `packages/events/bus.py`).
 
 | Topic | Events | Producer → Consumers |
 |---|---|---|
@@ -1308,23 +545,19 @@ negotiation) for the portal; mTLS + machine identity for service-to-service.
 
 Every agent action is attributed to a verified corporate identity.
 
-```python
-# packages/identity/machine.py
-class MachineIdentity(BaseModel):
-    id: AgentIdentityId
-    tenant_id: str
-    public_key: str                   # for signing audit records
-    allowed_mandate_kinds: list[MandateKind]
-    max_annual_spend_scope: Decimal   # ceiling on cohort spend it may touch
-    issued_at: datetime
-    expires_at: datetime              # short-lived; rotated automatically
-    revoked: bool = False
-```
+`MachineIdentity`, `InMemoryIdentityService` are defined in
+[`packages/identity/machine.py`](../packages/identity/machine.py) — `id`, `tenant_id`,
+`allowed_mandate_kinds`, `max_annual_spend_scope` (ceiling on the annual spend of the
+supplier cohort it may touch, computed from the mandate's cohort at approval time and
+enforced by the Guardrail Service — see §8.5), `issued_at`/`expires_at` (short-lived,
+rotated), `revoked`.
 
 - Identities issued by the identity service (backed by SPIFFE/SPIRE or cloud workload
-  identity), rotated on a short TTL, checked by the Guardrail Service on every turn.
+  identity in production; in-memory today), rotated on a short TTL, checked by the
+  Guardrail Service on every turn.
 - **Least privilege:** an identity for a payment-terms mandate cannot act on a rebate
-  mandate; scopes are enforced at the gateway and in guardrails.
+  mandate; scopes are enforced in guardrails (gateway-level enforcement — e.g. rejecting
+  a request whose identity doesn't match the calling service — is not yet built).
 
 ### 14.2 Append-only audit log
 
@@ -1334,13 +567,12 @@ signature, previous-record hash)` — a per-session hash chain, so tampering is
 detectable and any negotiation can be **deterministically replayed**: feed the recorded
 `ContextVector`s back through the (versioned) decision core and diff the outputs.
 
-```python
-# services/audit/replay.py
-async def replay_session(session_id: str) -> ReplayReport:
-    """Re-run every recorded turn through the decision core version that was
-    live at the time (pinned by digest) and assert byte-identical Decisions.
-    Any divergence ⇒ integrity incident."""
-```
+`replay_session()` in [`services/audit/replay.py`](../services/audit/replay.py) re-runs
+every recorded turn through the decision engine against the recorded mandate/session/
+context-vector snapshot and asserts a byte-identical `Decision`. Any divergence is an
+integrity incident. (Pinning the decision-core version by digest — so replay uses
+exactly the code that was live at the time, not today's HEAD — is a stated goal not yet
+implemented; today's replay always uses the current `DecisionEngine`.)
 
 ### 14.3 Dual control & approval gates
 
@@ -1355,26 +587,18 @@ async def replay_session(session_id: str) -> ReplayReport:
 
 ## 15. Telemetry & Drift Monitoring
 
-Implements the real-time performance stream → drift decision → rollback loop.
-
-```python
-# services/telemetry/drift.py
-class DriftMonitor:
-    """Consumes audit.v1 + session events; maintains rolling baselines per
-    mandate. On breach: raises DriftAlarmRaised, which the governance
-    handler turns into MandatePaused + RollbackExecuted (auto), plus a
-    human review item. Autonomy resumes only by human action."""
-
-    TRACKED = {
-        "avg_agreed_utility":        {"window": "7d", "min_z": -2.5},
-        "escalation_rate":           {"window": "1d", "max": 0.25},
-        "nlu_low_confidence_rate":   {"window": "1d", "max": 0.15},
-        "guardrail_block_rate":      {"window": "1d", "max": 0.02},
-        "conclusion_rate":           {"window": "14d", "min_z": -2.0},
-        "sentiment_mean":            {"window": "3d", "min": -0.2},
-        "token_cost_per_session":    {"window": "1d", "max_z": 3.0},
-    }
-```
+Implements the real-time performance stream → drift decision → rollback loop:
+`DriftMonitor` + `GovernanceService` in
+[`services/telemetry/drift.py`](../services/telemetry/drift.py). On breach:
+`DriftAlarmRaised` → the mandate is paused (`MandatePaused`) and a human review item is
+raised; autonomy resumes only by human action. `TurnHandler` observes every turn
+(escalation/guardrail-block/low-confidence rates, sentiment, agreed utility) and calls
+`GovernanceService.evaluate_and_enforce` after each one; session conclusions are
+observed the same way off `SessionTerminal`. `DriftMonitor` itself only ever evaluates
+the latest recorded value (plus history for the z-scored metrics) — the rate/window
+computation for `*_rate` metrics happens in `GovernanceService`, not in `DriftMonitor`.
+**Known gap:** `token_cost_per_session` has no wiring — nothing in this codebase tracks
+LLM token usage yet, so that threshold never fires.
 
 Standard observability: OpenTelemetry traces across the turn pipeline (one trace per
 turn, `session_id` as baggage), RED metrics per service, structured logs with
@@ -1411,7 +635,7 @@ ai-negotiation-engine/
 ├── packages/                        # pure libraries — no I/O, no frameworks
 │   ├── domain/                      # §5 canonical models (models.py, session.py)
 │   ├── decision/                    # §8 utility.py, concession.py, meso.py
-│   ├── events/                      # §12 envelope, event types, topic registry
+│   ├── events/                      # §12 BaseEvent + typed event classes, bus
 │   ├── identity/                    # §14 machine identity types & verification
 │   └── connectors/                  # §11 base.py + vendor adapters + fake.py
 ├── services/                        # deployable units (FastAPI / worker mains)
@@ -1522,6 +746,11 @@ flowchart LR
 
 ---
 
-*This document is the architectural baseline. Each section's code blocks are intended to
-be extracted verbatim into the corresponding package/service as development starts;
-changes to interfaces defined here require an ADR.*
+*This document is the architectural baseline: the target design, the "why" behind it,
+and pointers to the canonical source. It intentionally does not duplicate implementation
+code — the source files linked throughout are the single source of truth for field
+names, types, and logic. Where this document's design and the current implementation
+diverge (a phase not yet built, a stubbed check), that's called out inline rather than
+silently glossed over. Changes to the design described here still warrant an ADR;
+changes to the implementation just require updating the code (and, if the design intent
+changed too, this document).*
