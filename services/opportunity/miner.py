@@ -18,7 +18,7 @@ from decimal import Decimal
 from packages.domain.models import Mandate, TermType
 from packages.events.bus import EventBus
 from packages.events.types import OpportunityCandidateFound
-from services.orchestrator.repository import Repository
+from services.orchestrator.repository import NotFound, Repository
 
 
 @dataclass
@@ -38,8 +38,12 @@ class OpportunityMiner:
         self._weights = weights or MinerWeights()
 
     async def scan(self, mandate: Mandate) -> list[OpportunityCandidateFound]:
-        suppliers = [await self._repo.load_supplier(sid)
-                     for sid in mandate.supplier_ids]
+        suppliers = []
+        for supplier_id in mandate.supplier_ids:
+            try:
+                suppliers.append(await self._repo.load_supplier(supplier_id))
+            except NotFound:
+                continue  # cohort references a supplier not yet on file; skip it
         if not suppliers:
             return []
         max_spend = max((s.annual_spend for s in suppliers), default=Decimal(0))

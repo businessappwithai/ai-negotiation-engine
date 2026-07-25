@@ -47,9 +47,18 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
 
     @app.post("/v1/mandates", status_code=201)
     async def create_mandate(body: CreateMandateRequest):
+        if any(not (Decimal(0) <= b.weight <= Decimal(1))
+               for b in body.contract_space.bounds):
+            raise HTTPException(422, "each term weight must be within [0, 1]")
         weights = sum(b.weight for b in body.contract_space.bounds)
         if weights != Decimal(1):
             raise HTTPException(422, f"term weights must sum to 1 (got {weights})")
+        try:
+            await ctx.repo.load_mandate(body.id)
+        except NotFound:
+            pass
+        else:
+            raise HTTPException(409, f"mandate {body.id!r} already exists")
         mandate = Mandate(status=MandateStatus.PENDING_APPROVAL,
                           **body.model_dump())
         await ctx.repo.save_mandate(mandate)
@@ -58,6 +67,9 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
     @app.post("/v1/mandates/{mandate_id}/approve")
     async def approve_mandate(mandate_id: str, body: ApproveMandateRequest):
         mandate = await _mandate(ctx, mandate_id)
+        if mandate.status != MandateStatus.PENDING_APPROVAL:
+            raise HTTPException(
+                409, f"mandate is {mandate.status.value}, not pending approval")
         # Dual control: activation issues a scoped machine identity (§14),
         # scoped to the total annual spend of the mandate's supplier cohort —
         # the ceiling the approver is actually signing off on.
@@ -102,13 +114,11 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
 
     @app.get("/v1/sessions/{session_id}")
     async def get_session(session_id: str):
-        try:
-            return await ctx.repo.load(session_id)
-        except NotFound:
-            raise HTTPException(404, "session not found") from None
+        return await _session(ctx, session_id)
 
     @app.get("/v1/sessions/{session_id}/audit")
     async def get_audit(session_id: str):
+        await _session(ctx, session_id)  # 404 rather than a hollow "valid" empty chain
         return {
             "chain_valid": ctx.audit.verify_chain(session_id),
             "records": [r.model_dump(mode="json")
@@ -121,10 +131,7 @@ def create_app(ctx: AppContext | None = None) -> FastAPI:
 
     @app.post("/v1/reviews/{session_id}/resolve")
     async def resolve_review(session_id: str, body: ResolveReviewRequest):
-        try:
-            session = await ctx.repo.load(session_id)
-        except NotFound:
-            raise HTTPException(404, "session not found") from None
+        session = await _session(ctx, session_id)
         if session.state != SessionState.ESCALATED_HUMAN:
             raise HTTPException(409, "session is not escalated")
         if body.action == "resume":
@@ -147,6 +154,13 @@ async def _mandate(ctx: AppContext, mandate_id: str) -> Mandate:
         return await ctx.repo.load_mandate(mandate_id)
     except NotFound:
         raise HTTPException(404, "mandate not found") from None
+
+
+async def _session(ctx: AppContext, session_id: str):
+    try:
+        return await ctx.repo.load(session_id)
+    except NotFound:
+        raise HTTPException(404, "session not found") from None
 
 
 app = create_app()

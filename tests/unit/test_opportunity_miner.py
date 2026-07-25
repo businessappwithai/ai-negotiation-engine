@@ -48,6 +48,18 @@ async def test_supplier_already_at_target_terms_and_low_relative_spend_scores_lo
     assert "sup-1" not in {c.supplier_id for c in candidates}
 
 
+async def test_unregistered_supplier_id_is_skipped_not_raised():
+    # Regression: mandate.supplier_ids referencing a supplier the repo has
+    # never seen used to raise NotFound out of scan() unhandled.
+    miner, bus = await make_miner([])
+    mandate = make_mandate()
+    mandate.supplier_ids = ["sup-does-not-exist"]
+
+    candidates = await miner.scan(mandate)
+
+    assert candidates == []
+
+
 async def test_no_suppliers_returns_empty():
     miner, bus = await make_miner([])
     mandate = make_mandate()

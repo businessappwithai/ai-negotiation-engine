@@ -1,5 +1,6 @@
 from fastapi.testclient import TestClient
 
+from packages.domain.models import MandateStatus
 from packages.domain.session import NegotiationSession, SessionState
 from services.app_context import build_app_context
 from services.gateway.app import create_app
@@ -58,7 +59,8 @@ async def _save_mandate_and_supplier(ctx, mandate=None, supplier=None):
 def test_approve_mandate_activates_and_computes_spend_scope():
     client, ctx = make_client()
     import asyncio
-    mandate, supplier = asyncio.run(_save_mandate_and_supplier(ctx))
+    mandate, supplier = asyncio.run(_save_mandate_and_supplier(
+        ctx, mandate=make_mandate(status=MandateStatus.PENDING_APPROVAL)))
 
     resp = client.post(f"/v1/mandates/{mandate.id}/approve", json={"approver": "pat"})
 
@@ -79,6 +81,80 @@ def test_pause_mandate():
 
     assert resp.status_code == 200
     assert resp.json()["status"] == "paused"
+
+
+# -- regression: bugs found via a live QA pass (uvicorn, real HTTP, no fixtures
+# pre-seeded on the server's behalf) -----------------------------------------
+
+
+def test_scan_mandate_with_unregistered_supplier_does_not_500():
+    # Realistic state via the API alone: there is no supplier-creation
+    # endpoint, so a freshly-created mandate's supplier_ids routinely
+    # reference suppliers the repo has never seen. This used to crash the
+    # whole scan with an unhandled NotFound -> 500.
+    client, ctx = make_client()
+    resp = client.post("/v1/mandates", json=mandate_body(id="mand-no-supplier"))
+    assert resp.status_code == 201
+
+    scan_resp = client.post("/v1/mandates/mand-no-supplier/scan")
+
+    assert scan_resp.status_code == 200
+    assert scan_resp.json()["candidates"] == []
+
+
+def test_create_mandate_rejects_negative_or_over_one_weight():
+    client, ctx = make_client()
+    space = payment_terms_space().model_dump(mode="json")
+    space["bounds"][0]["weight"] = "1.5"
+    space["bounds"][1]["weight"] = "-0.5"  # sums to 1.0 but each is out of range
+
+    resp = client.post("/v1/mandates", json=mandate_body(contract_space=space))
+
+    assert resp.status_code == 422
+
+
+def test_create_mandate_rejects_duplicate_id():
+    client, ctx = make_client()
+    first = client.post("/v1/mandates", json=mandate_body(id="mand-dup"))
+    assert first.status_code == 201
+
+    second = client.post("/v1/mandates", json=mandate_body(id="mand-dup"))
+
+    assert second.status_code == 409
+    # the original mandate's state must survive the rejected duplicate
+    assert client.get("/v1/mandates/mand-dup/sessions").status_code == 200
+
+
+def test_approve_mandate_rejects_when_not_pending_approval():
+    client, ctx = make_client()
+    import asyncio
+    mandate, _ = asyncio.run(_save_mandate_and_supplier(
+        ctx, mandate=make_mandate(status=MandateStatus.ACTIVE)))
+
+    resp = client.post(f"/v1/mandates/{mandate.id}/approve", json={"approver": "pat"})
+
+    assert resp.status_code == 409
+
+
+def test_approve_mandate_does_not_reissue_identity_for_paused_mandate():
+    client, ctx = make_client()
+    import asyncio
+    mandate, _ = asyncio.run(_save_mandate_and_supplier(
+        ctx, mandate=make_mandate(agent_identity="mid-original",
+                                  status=MandateStatus.PAUSED)))
+
+    resp = client.post(f"/v1/mandates/{mandate.id}/approve", json={"approver": "pat"})
+
+    assert resp.status_code == 409
+    unchanged = asyncio.run(ctx.repo.load_mandate(mandate.id))
+    assert unchanged.agent_identity == "mid-original"
+    assert unchanged.status == MandateStatus.PAUSED
+
+
+def test_get_audit_404_for_unknown_session():
+    client, ctx = make_client()
+    resp = client.get("/v1/sessions/does-not-exist/audit")
+    assert resp.status_code == 404
 
 
 def test_scan_mandate_returns_candidates():
